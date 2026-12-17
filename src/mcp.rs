@@ -24,8 +24,10 @@ use crate::models::{
 };
 use crate::wav::MixBudget;
 
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+const SERVER_INSTRUCTIONS: &str = "Sandboxed Xiaomi MiMo-V2.5 audio server. Call `mimo_voices` first to inspect available built-in voice IDs, models, workspace path, overwrite policy, and whether MIMO_API_KEY is configured. Use `mimo_tts` for single preset-voice clips, `mimo_voice_design` for text-described custom voices, `mimo_voice_clone` to clone a local .mp3/.wav reference sample, `mimo_dub` for multi-line .srt/.txt/.md batch dubbing and WAV timeline mixing, and `mimo_asr` for speech-to-text transcription. All file inputs and outputs are confined to the configured MCP workspace; existing files are never overwritten unless the server was started with `--allow-overwrite` and `overwrite: true` is passed.";
 const MAX_STDIO_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONCURRENT_TOOLS: usize = 4;
 const MAX_MCP_GAP_MS: u64 = 60_000;
@@ -471,7 +473,8 @@ async fn handle_parsed_message(msg: &Value, state: &McpState) -> Option<Value> {
                     "serverInfo": {
                         "name": "mimo-voice",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": SERVER_INSTRUCTIONS
                 }),
             ))
         }
@@ -529,6 +532,7 @@ async fn handle_parsed_message(msg: &Value, state: &McpState) -> Option<Value> {
                         id,
                         json!({
                             "content": [{ "type": "text", "text": text }],
+                            "structuredContent": success.payload,
                             "isError": success.is_error
                         }),
                     ))
@@ -557,102 +561,396 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "mimo_tts",
-            "description": "Synthesize speech using Xiaomi MiMo-V2.5-TTS built-in voices and save audio inside the MCP workspace.",
+            "title": "MiMo Text-to-Speech (Built-in Voices)",
+            "description": "Synthesize a single utterance with Xiaomi MiMo-V2.5 built-in voices and write audio inside the MCP workspace (requires MIMO_API_KEY). Use this for preset-voice synthesis after checking `mimo_voices`; use `mimo_voice_design` to invent a voice from text, `mimo_voice_clone` to match an audio sample, or `mimo_dub` for multi-line scripts. Fails instead of overwriting existing files unless started with `--allow-overwrite` and `overwrite: true`.",
+            "annotations": {
+                "title": "MiMo Text-to-Speech (Built-in Voices)",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "text": { "type": "string", "description": "Spoken text to synthesize." },
-                    "output": { "type": "string", "description": "Output path inside MCP workspace (default: unique mimo_tts_<ts>.<ext>)." },
-                    "voice": { "type": "string", "description": "Built-in voice ID: mimo_default, 冰糖, 茉莉, 苏打, 白桦, Mia, Chloe, Milo, Dean." },
-                    "instruction": { "type": "string", "description": "Optional style, emotion, speed, or singing instruction." },
-                    "format": { "type": "string", "enum": SUPPORTED_TTS_FORMATS },
-                    "stream": { "type": "boolean" },
-                    "overwrite": { "type": "boolean", "description": "Requires server --allow-overwrite." },
-                    "model": { "type": "string" }
+                    "text": {
+                        "type": "string",
+                        "description": "Non-empty spoken text to synthesize into audio."
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Relative or workspace-scoped output file path (default: auto-generated unique filename `mimo_tts_<timestamp>_<seq>.<ext>` inside the MCP workspace)."
+                    },
+                    "voice": {
+                        "type": "string",
+                        "default": "mimo_default",
+                        "description": "Built-in voice ID from `mimo_voices` (e.g., `mimo_default`, `冰糖`, `茉莉`, `苏打`, `白桦`, `Mia`, `Chloe`, `Milo`, `Dean`). Defaults to server config `default_voice` (`mimo_default`)."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional speaking style, emotion, pace, dialect, or singing instruction applied to the utterance."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": SUPPORTED_TTS_FORMATS,
+                        "default": "wav",
+                        "description": "Output audio format: `wav` (default), `mp3`, or `pcm16` (recommended when `stream: true`)."
+                    },
+                    "stream": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When `true`, consume Server-Sent Events (SSE) audio chunks from the upstream API before writing the assembled file; defaults to `false`."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow replacing an existing file at `output`. Rejected with JSON-RPC `-32602` unless the server was launched with `--allow-overwrite`."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": MODEL_TTS_DEFAULT,
+                        "description": "Optional TTS model ID override (defaults to `mimo-v2.5-tts` or config `tts_model`)."
+                    }
                 },
                 "required": ["text"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean", "description": "True when synthesis and file write succeeded." },
+                    "model": { "type": "string", "description": "Resolved MiMo TTS model used." },
+                    "voice": { "type": "string", "description": "Built-in voice identifier used." },
+                    "format": { "type": "string", "description": "Audio format written (`wav`, `mp3`, or `pcm16`)." },
+                    "output": { "type": "string", "description": "Resolved absolute path of the written audio file inside the MCP workspace." },
+                    "bytes": { "type": "integer", "description": "Size of the written audio file in bytes." },
+                    "streamed_chunks": { "type": "integer", "description": "Number of SSE audio chunks received (`0` for non-streaming calls)." },
+                    "transcript": { "type": ["string", "null"], "description": "Optional model transcript returned alongside audio, or null." }
+                },
+                "required": ["ok", "model", "voice", "format", "output", "bytes", "streamed_chunks", "transcript"]
             }
         }),
         json!({
             "name": "mimo_voice_design",
-            "description": "Create a custom voice from a natural-language description via mimo-v2.5-tts-voicedesign and save inside MCP workspace.",
+            "title": "MiMo Voice Design & Synthesis",
+            "description": "Design a custom voice from a natural-language `voice_prompt` and immediately synthesize `text` into an audio file inside the MCP workspace via `mimo-v2.5-tts-voicedesign` (requires MIMO_API_KEY; ephemeral per call, does not save a reusable voice ID in `mimo_voices`). Use when you want an original voice without a reference clip; use `mimo_tts` for built-in voices or `mimo_voice_clone` to clone a local audio sample.",
+            "annotations": {
+                "title": "MiMo Voice Design & Synthesis",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "text": { "type": "string" },
-                    "voice_prompt": { "type": "string" },
-                    "instruction": { "type": "string" },
-                    "output": { "type": "string" },
-                    "format": { "type": "string", "enum": SUPPORTED_TTS_FORMATS },
-                    "overwrite": { "type": "boolean" },
-                    "model": { "type": "string" }
+                    "text": {
+                        "type": "string",
+                        "description": "Non-empty spoken text to synthesize using the newly designed custom voice."
+                    },
+                    "voice_prompt": {
+                        "type": "string",
+                        "description": "Natural-language description of the desired speaker persona, timbre, age, gender, and tone (e.g., `Warm calm female narrator with clear articulation`)."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional per-utterance delivery instruction (emotion, speed, emphasis) combined with `voice_prompt`."
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Workspace-scoped output audio path (default: auto-generated unique `mimo_design_<timestamp>_<seq>.<ext>`)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": SUPPORTED_TTS_FORMATS,
+                        "default": "wav",
+                        "description": "Output audio format: `wav` (default), `mp3`, or `pcm16`."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow replacing an existing file at `output`. Rejected unless the server was started with `--allow-overwrite`."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": MODEL_TTS_VOICE_DESIGN,
+                        "description": "Optional voice-design model override (defaults to `mimo-v2.5-tts-voicedesign`)."
+                    }
                 },
                 "required": ["text", "voice_prompt"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean", "description": "True when synthesis and file write succeeded." },
+                    "model": { "type": "string", "description": "Resolved MiMo voice-design model used." },
+                    "format": { "type": "string", "description": "Audio format written (`wav`, `mp3`, or `pcm16`)." },
+                    "output": { "type": "string", "description": "Resolved absolute path of the generated audio file inside the MCP workspace." },
+                    "bytes": { "type": "integer", "description": "Size of the generated audio file in bytes." },
+                    "transcript": { "type": ["string", "null"], "description": "Optional model transcript returned alongside audio, or null." }
+                },
+                "required": ["ok", "model", "format", "output", "bytes", "transcript"]
             }
         }),
         json!({
             "name": "mimo_voice_clone",
-            "description": "Clone a voice from a local .mp3 or .wav sample inside MCP workspace (<= 7.5 MiB raw) via mimo-v2.5-tts-voiceclone.",
+            "title": "MiMo Voice Clone & Synthesis",
+            "description": "Clone a speaker's voice from a local `.mp3` or `.wav` sample (`<= 7.5 MB` raw) inside the MCP workspace and immediately synthesize `text` into a new audio file via `mimo-v2.5-tts-voiceclone` (requires MIMO_API_KEY; uploads sample to Xiaomi MiMo cloud API; ephemeral per call and does not register a persistent voice in `mimo_voices`). Use when you have an authorized reference clip; use `mimo_tts` for built-in voices or `mimo_voice_design` for text-described voices.",
+            "annotations": {
+                "title": "MiMo Voice Clone & Synthesis",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "text": { "type": "string" },
-                    "sample_path": { "type": "string" },
-                    "instruction": { "type": "string" },
-                    "output": { "type": "string" },
-                    "format": { "type": "string", "enum": SUPPORTED_TTS_FORMATS },
-                    "overwrite": { "type": "boolean" },
-                    "model": { "type": "string" }
+                    "text": {
+                        "type": "string",
+                        "description": "Non-empty spoken text to synthesize in the cloned speaker's voice."
+                    },
+                    "sample_path": {
+                        "type": "string",
+                        "description": "Path to an existing `.mp3` or `.wav` reference audio file inside the MCP workspace (`<= 7.5 MB` raw / `<= 10 MiB` base64; symlinks rejected)."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional speaking style, emotion, or pacing instruction for the synthesized utterance."
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Workspace-scoped output audio path distinct from `sample_path` (default: unique `mimo_clone_<timestamp>_<seq>.<ext>`)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": SUPPORTED_TTS_FORMATS,
+                        "default": "wav",
+                        "description": "Output audio format: `wav` (default), `mp3`, or `pcm16`."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow replacing an existing file at `output`. Rejected unless the server was started with `--allow-overwrite`."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": MODEL_TTS_VOICE_CLONE,
+                        "description": "Optional voice-clone model override (defaults to `mimo-v2.5-tts-voiceclone`)."
+                    }
                 },
                 "required": ["text", "sample_path"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean", "description": "True when cloning synthesis and file write succeeded." },
+                    "model": { "type": "string", "description": "Resolved MiMo voice-clone model used." },
+                    "sample": { "type": "string", "description": "Resolved path of the workspace reference audio file." },
+                    "format": { "type": "string", "description": "Audio format written (`wav`, `mp3`, or `pcm16`)." },
+                    "output": { "type": "string", "description": "Resolved absolute path of the generated audio file inside the MCP workspace." },
+                    "bytes": { "type": "integer", "description": "Size of the generated audio file in bytes." },
+                    "transcript": { "type": ["string", "null"], "description": "Optional model transcript returned alongside audio, or null." }
+                },
+                "required": ["ok", "model", "sample", "format", "output", "bytes", "transcript"]
             }
         }),
         json!({
             "name": "mimo_asr",
-            "description": "Transcribe a local audio file inside MCP workspace via Xiaomi MiMo-V2.5-ASR (uploads audio to Xiaomi MiMo cloud API).",
+            "title": "MiMo Audio Transcription (ASR)",
+            "description": "Transcribe a local audio file (`.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.mp4`, or `.webm`, `<= 25 MiB`) inside the MCP workspace into plain text via Xiaomi `mimo-v2.5-asr` (requires MIMO_API_KEY; uploads audio to Xiaomi MiMo cloud API; read-only locally, writes no files). Use for speech-to-text; use `mimo_tts` or `mimo_dub` for text-to-speech. Returns JSON containing plain transcript `text` without timestamps.",
+            "annotations": {
+                "title": "MiMo Audio Transcription (ASR)",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "audio_path": { "type": "string" },
-                    "prompt": { "type": "string" },
-                    "model": { "type": "string" }
+                    "audio_path": {
+                        "type": "string",
+                        "description": "Path to an existing audio file inside the MCP workspace (`.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.mp4`, or `.webm`; max 25 MiB; symlinks rejected)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional context or vocabulary hint (e.g., proper nouns, technical terms, or expected language) to guide transcription accuracy."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": MODEL_ASR_DEFAULT,
+                        "description": "Optional ASR model override (defaults to `mimo-v2.5-asr` or config `asr_model`)."
+                    }
                 },
                 "required": ["audio_path"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean", "description": "True when transcription succeeded." },
+                    "model": { "type": "string", "description": "Resolved MiMo ASR model used." },
+                    "format": { "type": "string", "description": "Detected input audio format sent to the API." },
+                    "input_bytes": { "type": "integer", "description": "Raw size of the uploaded audio file in bytes." },
+                    "text": { "type": "string", "description": "Plain-text transcript (no per-word timestamps)." }
+                },
+                "required": ["ok", "model", "format", "input_bytes", "text"]
             }
         }),
         json!({
             "name": "mimo_dub",
-            "description": "Batch-dub a .srt/.txt/.md script inside MCP workspace (<= 256 KiB, <= 100 cues) with SHA-256 resume and optional bounded pure-Rust WAV timeline mix.",
+            "title": "MiMo Batch Script Dubbing & WAV Mixing",
+            "description": "Batch-dub a multi-line `.srt`, `.txt`, or `.md` script (`<= 256 KiB`, `<= 100` cues) inside the MCP workspace into numbered audio clips, a SHA-256 `manifest.json`, and an optional pure-Rust timeline-mixed master WAV (`mix_output`; requires MIMO_API_KEY). Use instead of repeated `mimo_tts` calls for subtitles or multi-speaker dialogues; split scripts larger than 100 cues or 256 KiB first. Writes files inside `out_dir` and returns a concise JSON summary without echoing full script text.",
+            "annotations": {
+                "title": "MiMo Batch Script Dubbing & WAV Mixing",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "script_path": { "type": "string", "description": "Path to .srt, .txt, or .md script inside MCP workspace." },
-                    "out_dir": { "type": "string", "description": "Output directory inside MCP workspace (default: unique mimo_dub_<ts>)." },
-                    "mix_output": { "type": "string", "description": "Optional master WAV path inside MCP workspace." },
-                    "voice": { "type": "string" },
-                    "instruction": { "type": "string" },
-                    "format": { "type": "string", "enum": SUPPORTED_TTS_FORMATS },
-                    "jobs": { "type": "integer", "minimum": 1, "maximum": 8 },
-                    "resume": { "type": "boolean" },
-                    "overwrite": { "type": "boolean", "description": "Requires server --allow-overwrite." },
-                    "gap_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
-                    "model": { "type": "string" }
+                    "script_path": {
+                        "type": "string",
+                        "description": "Path to an existing `.srt`, `.txt`, or `.md` script inside the MCP workspace (`<= 256 KiB`, `<= 100` cues; supports `[Voice | instruction] line` tags)."
+                    },
+                    "out_dir": {
+                        "type": "string",
+                        "description": "Output directory inside the MCP workspace for numbered clips and `manifest.json` (default: unique `mimo_dub_<timestamp>_<seq>`)."
+                    },
+                    "mix_output": {
+                        "type": "string",
+                        "description": "Optional workspace-scoped master `.wav` path to assemble all generated WAV clips onto a bounded pure-Rust timeline (requires `format: \"wav\"`)."
+                    },
+                    "voice": {
+                        "type": "string",
+                        "default": "mimo_default",
+                        "description": "Fallback built-in voice ID from `mimo_voices` for cues that do not specify an inline `[Voice]` tag."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional fallback delivery/style instruction for cues without an inline `[Voice | instruction]` tag."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": SUPPORTED_TTS_FORMATS,
+                        "default": "wav",
+                        "description": "Per-clip audio format: `wav` (default; required when `mix_output` is set), `mp3`, or `pcm16`."
+                    },
+                    "jobs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8,
+                        "default": 2,
+                        "description": "Maximum concurrent TTS synthesis requests (`1` to `8`, default `2`)."
+                    },
+                    "resume": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When `true` (default), reuse existing clips in `out_dir` whose SHA-256 cue fingerprint matches `manifest.json`."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow overwriting existing non-resumed clip files or `mix_output`. Rejected unless the server was started with `--allow-overwrite`."
+                    },
+                    "gap_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 60000,
+                        "default": 250,
+                        "description": "Silence gap in milliseconds inserted between sequential non-SRT cues when mixing (`0` to `60000`, default `250`)."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": MODEL_TTS_DEFAULT,
+                        "description": "Optional TTS model ID override for batch cues (defaults to `mimo-v2.5-tts` or config `tts_model`)."
+                    }
                 },
                 "required": ["script_path"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean", "description": "True when all cues succeeded and any requested WAV mix succeeded." },
+                    "out_dir": { "type": "string", "description": "Resolved output directory containing clips and `manifest.json`." },
+                    "manifest_path": { "type": "string", "description": "Path to the written `manifest.json` inside `out_dir`." },
+                    "total_cues": { "type": "integer", "description": "Total parsed cues in the script." },
+                    "generated": { "type": "integer", "description": "Number of cues freshly synthesized in this run." },
+                    "skipped": { "type": "integer", "description": "Number of cues reused via SHA-256 `--resume`." },
+                    "failed": { "type": "integer", "description": "Number of cues that failed synthesis." },
+                    "mix_status": { "type": "string", "description": "Master timeline mix status (`not_requested`, `mixed`, or `failed`)." },
+                    "mix_error": { "type": ["string", "null"], "description": "Error message if mixing failed, otherwise null." },
+                    "mixed": { "type": ["object", "null"], "description": "Master WAV metadata (`output`, `total_duration_ms`, `sample_rate`, `channels`, `bytes`, `clipped_samples`, `overflow_cues`) when mixed, otherwise null." },
+                    "failed_samples": {
+                        "type": "array",
+                        "description": "Up to 5 sample cue failure records (`index`, `error`).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": { "type": "integer" },
+                                "error": { "type": ["string", "null"] }
+                            }
+                        }
+                    }
+                },
+                "required": ["ok", "out_dir", "manifest_path", "total_cues", "generated", "skipped", "failed", "mix_status", "mix_error", "mixed", "failed_samples"]
             }
         }),
         json!({
             "name": "mimo_voices",
-            "description": "List available Xiaomi MiMo-V2.5 audio models, built-in voice IDs, and active MCP workspace settings.",
+            "title": "List MiMo Voices, Models & Workspace State",
+            "description": "Inspect live MCP workspace path, overwrite policy, API key readiness (`api_key_configured`), active endpoint, supported MiMo-V2.5 model IDs, and all built-in voice IDs (read-only, zero parameters, no network call or API key required). Call this discovery tool first before `mimo_tts`, `mimo_dub`, `mimo_voice_design`, `mimo_voice_clone`, or `mimo_asr` to pick valid voice IDs and verify server readiness.",
+            "annotations": {
+                "title": "List MiMo Voices, Models & Workspace State",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {}
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Canonical root directory confining all MCP file reads and writes." },
+                    "allow_overwrite": { "type": "boolean", "description": "Whether the server was started with `--allow-overwrite`." },
+                    "api_key_configured": { "type": "boolean", "description": "Whether a Xiaomi MiMo API key is currently configured for cloud audio tools." },
+                    "base_url": { "type": ["string", "null"], "description": "Active Xiaomi MiMo API base URL, or null when no API key is configured." },
+                    "models": {
+                        "type": "object",
+                        "description": "Default Xiaomi MiMo-V2.5 model identifiers.",
+                        "properties": {
+                            "tts": { "type": "string" },
+                            "voice_design": { "type": "string" },
+                            "voice_clone": { "type": "string" },
+                            "asr": { "type": "string" }
+                        },
+                        "required": ["tts", "voice_design", "voice_clone", "asr"]
+                    },
+                    "voices": {
+                        "type": "array",
+                        "description": "Built-in voice presets usable in `mimo_tts` and `mimo_dub`.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "lang": { "type": "string" },
+                                "style": { "type": "string" }
+                            },
+                            "required": ["id", "lang", "style"]
+                        }
+                    }
+                },
+                "required": ["workspace", "allow_overwrite", "api_key_configured", "base_url", "models", "voices"]
             }
         }),
     ]
@@ -1334,6 +1632,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(voices["result"]["isError"], false);
+        assert_eq!(
+            voices["result"]["structuredContent"]["api_key_configured"],
+            false
+        );
         let body: Value =
             serde_json::from_str(voices["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["api_key_configured"], false);
@@ -1360,5 +1662,45 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(err_text.contains("MIMO_API_KEY"));
+    }
+
+    #[test]
+    fn mcp_tool_definitions_have_complete_annotations_params_and_output_schemas() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 6);
+        for tool in defs {
+            let name = tool["name"].as_str().expect("tool name");
+            assert!(
+                tool["description"].as_str().is_some_and(|s| s.len() >= 40),
+                "{name} must have descriptive summary"
+            );
+            let ann = tool["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} missing annotations"));
+            for key in [
+                "title",
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(ann.contains_key(key), "{name} missing annotation {key}");
+            }
+            let props = tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} missing inputSchema.properties"));
+            for (prop_name, prop_schema) in props {
+                assert!(
+                    prop_schema["description"]
+                        .as_str()
+                        .is_some_and(|d| !d.trim().is_empty()),
+                    "{name}.{prop_name} missing parameter description"
+                );
+            }
+            assert!(
+                tool["outputSchema"]["properties"].is_object(),
+                "{name} missing outputSchema"
+            );
+        }
     }
 }

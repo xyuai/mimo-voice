@@ -1,6 +1,6 @@
 [package]
 name = "mimo-voice"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Single-binary Rust CLI & stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, SRT Timeline Dubbing/Mixing, and ASR"
