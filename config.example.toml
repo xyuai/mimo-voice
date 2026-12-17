@@ -1,11 +1,15 @@
 # Example ~/.mimo-voice/config.toml
-# API key (Token Plan keys start with `tp-`; pay-as-you-go keys use api.xiaomimimo.com)
+#
+# API key:
+# - Token Plan keys start with `tp-` and auto-route to China Token Plan (cn)
+# - Pay-as-you-go keys auto-route to https://api.xiaomimimo.com/v1
 # api_key = "tp-your-token-plan-key"
 
-# Optional region override: cn | sgp | ams | payg
-region = "cn"
+# Optional endpoint region override: cn | sgp | ams | payg
+# Keep commented out to let mimo-voice auto-detect based on your API key prefix.
+# region = "cn"
 
-# Optional explicit base URL override
+# Optional explicit OpenAI-compatible base URL override
 # base_url = "https://token-plan-cn.xiaomimimo.com/v1"
 
 # Defaults for TTS & ASR

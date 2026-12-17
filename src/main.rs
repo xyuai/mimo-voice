@@ -1,5 +1,6 @@
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -8,10 +9,11 @@ use serde_json::json;
 use mimo_voice::client::{AsrRequest, MiMoClient, TtsRequest};
 use mimo_voice::config::{
     BASE_URL_PAYG, BASE_URL_TOKEN_PLAN_AMS, BASE_URL_TOKEN_PLAN_CN, BASE_URL_TOKEN_PLAN_SGP,
-    ConfigOverrides, resolve_config,
+    ConfigOverrides, resolve_config, run_doctor,
 };
-use mimo_voice::dub::{DubOptions, run_batch_dub};
-use mimo_voice::mcp;
+use mimo_voice::dub::{DubOptions, dry_run_dub, run_batch_dub};
+use mimo_voice::fs_safe::{ensure_distinct_io_paths, write_file_atomic};
+use mimo_voice::mcp::{self, McpServerOptions};
 use mimo_voice::models::{
     BUILTIN_VOICES, MODEL_ASR_DEFAULT, MODEL_TTS_DEFAULT, MODEL_TTS_VOICE_CLONE,
     MODEL_TTS_VOICE_DESIGN, combine_instructions, describe_voice_for_log, encode_asr_audio,
@@ -22,7 +24,7 @@ use mimo_voice::models::{
 #[command(
     name = "mimo-voice",
     version,
-    about = "Zero-dependency Rust CLI & stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, Batch Dubbing, and ASR",
+    about = "Single-binary Rust CLI & stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, SRT Timeline Dubbing/Mixing, and ASR",
     long_about = None
 )]
 struct Cli {
@@ -51,16 +53,16 @@ struct GlobalArgs {
     #[arg(long, global = true)]
     timeout: Option<u64>,
 
-    /// Print machine-readable JSON output
+    /// Print machine-readable JSON output (including errors)
     #[arg(long, global = true)]
     json: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Synthesize speech with built-in MiMo-V2.5-TTS voices (supports style & singing tags)
+    /// Synthesize speech with built-in MiMo-V2.5-TTS voices (supports style, singing, and streaming pipe)
     Say {
-        /// Text to synthesize (omit or pass '-' to read from stdin)
+        /// Text to synthesize (omit or pass '-' to read piped stdin)
         text: Option<String>,
         /// Built-in voice ID (e.g. mimo_default, 冰糖, 茉莉, 苏打, 白桦, Mia, Chloe, Milo, Dean)
         #[arg(short = 'v', long)]
@@ -71,9 +73,12 @@ enum Commands {
         /// Audio output format: wav, mp3, or pcm16
         #[arg(short = 'f', long)]
         format: Option<String>,
-        /// Output audio file path (default: speech.<format>)
+        /// Output audio file path (default: speech.<format>; ignored when --stdout is set)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
+        /// Stream raw audio bytes directly to stdout as SSE chunks arrive (diagnostics go to stderr)
+        #[arg(long)]
+        stdout: bool,
         /// Use SSE streaming to receive audio chunks
         #[arg(long)]
         stream: bool,
@@ -83,7 +88,7 @@ enum Commands {
     },
     /// Design a brand-new custom voice from a text prompt (mimo-v2.5-tts-voicedesign)
     Design {
-        /// Text to synthesize (omit or pass '-' to read from stdin)
+        /// Text to synthesize (omit or pass '-' to read piped stdin)
         text: Option<String>,
         /// Natural-language description of the desired voice timbre and persona
         #[arg(short = 'p', long = "voice-prompt")]
@@ -103,9 +108,9 @@ enum Commands {
     },
     /// Clone a voice from a local .mp3 or .wav audio sample (mimo-v2.5-tts-voiceclone)
     Clone {
-        /// Text to synthesize (omit or pass '-' to read from stdin)
+        /// Text to synthesize (omit or pass '-' to read piped stdin)
         text: Option<String>,
-        /// Local reference audio file (.mp3 or .wav, <= 10 MB after base64)
+        /// Local reference audio file (.mp3 or .wav, <= 7.5 MiB raw / 10 MiB base64)
         #[arg(short = 's', long = "sample")]
         sample: PathBuf,
         /// Optional emotion, pacing, or scene instruction
@@ -123,7 +128,7 @@ enum Commands {
     },
     /// Transcribe audio to text via MiMo-V2.5-ASR (ZH/EN code-switch, dialects, song lyrics)
     Asr {
-        /// Local audio file (.mp3, .wav, .flac, .ogg, .m4a, .webm)
+        /// Local audio file (.mp3, .wav, .flac, .ogg, .m4a, .webm; uploaded to Xiaomi MiMo API)
         audio: PathBuf,
         /// Optional domain terminology or formatting hint
         #[arg(short = 'p', long)]
@@ -135,13 +140,19 @@ enum Commands {
         #[arg(short = 'm', long)]
         model: Option<String>,
     },
-    /// Batch-dub an .srt subtitle file or `[Voice] Line` dialogue script into numbered clips
+    /// Batch-dub an .srt subtitle or `[Voice] Line` dialogue script and optionally mix onto one master WAV timeline
     Dub {
         /// Path to an .srt subtitle or plain text / markdown dialogue script
         script: PathBuf,
         /// Directory to save numbered audio clips and manifest.json
         #[arg(short = 'o', long = "out-dir", default_value = "dub_out")]
         out_dir: PathBuf,
+        /// Mix all synthesized WAV clips into a single master timeline WAV track (pure Rust, no FFmpeg)
+        #[arg(long = "mix")]
+        mix_output: Option<PathBuf>,
+        /// Gap in milliseconds between sequential clips for non-SRT dialogue scripts
+        #[arg(long = "gap-ms", default_value_t = 250)]
+        gap_ms: u64,
         /// Fallback built-in voice when a line has no [Voice] tag
         #[arg(short = 'v', long)]
         voice: Option<String>,
@@ -154,17 +165,29 @@ enum Commands {
         /// Max concurrent synthesis requests (1..=8)
         #[arg(short = 'j', long, default_value_t = 2)]
         jobs: usize,
-        /// Skip clips that already exist and are non-empty
+        /// Skip unchanged clips verified by SHA-256 cue fingerprint and file hash
         #[arg(long)]
         resume: bool,
+        /// Preview cues, voices, and estimated API calls without sending any network requests
+        #[arg(long)]
+        dry_run: bool,
         /// Model override (default: mimo-v2.5-tts)
         #[arg(short = 'm', long)]
         model: Option<String>,
     },
+    /// Inspect local config, redacted API key source, resolved endpoint, and workspace permissions
+    Doctor,
     /// List built-in voices, MiMo-V2.5 audio models, and Token Plan endpoints
     Voices,
-    /// Run a stdio JSON-RPC 2.0 MCP server for Codex, Claude Code, MiMo-Code, and Cursor
-    Mcp,
+    /// Run a sandboxed stdio JSON-RPC 2.0 MCP server for Codex, Claude Code, MiMo-Code, and Cursor
+    Mcp {
+        /// Workspace directory that bounds all MCP file reads and writes (default: current directory)
+        #[arg(short = 'w', long, default_value = ".")]
+        workspace: PathBuf,
+        /// Allow MCP tools to overwrite existing files by default
+        #[arg(long)]
+        allow_overwrite: bool,
+    },
 }
 
 fn read_text_or_stdin(arg: Option<String>) -> Result<String> {
@@ -177,49 +200,185 @@ fn read_text_or_stdin(arg: Option<String>) -> Result<String> {
             Ok(trimmed)
         }
         _ => {
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                bail!(
+                    "No text provided and stdin is an interactive terminal. Pass text as an argument or pipe text via stdin (e.g. `echo \"Hello\" | mimo-voice say -`)."
+                );
+            }
             let mut buf = String::new();
-            std::io::stdin()
+            stdin
+                .lock()
                 .read_to_string(&mut buf)
                 .context("Failed to read text from stdin")?;
             let trimmed = buf.trim().to_string();
             if trimmed.is_empty() {
-                bail!("No text provided. Pass text as an argument or pipe via stdin.");
+                bail!("Stdin was empty. Provide non-empty text to synthesize.");
             }
             Ok(trimmed)
         }
     }
 }
 
-async fn write_audio_file(path: &PathBuf, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.global.json;
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if json_mode {
+                let payload = json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("Error: {err:#}");
+            }
+            ExitCode::FAILURE
+        }
     }
-    tokio::fs::write(path, bytes)
-        .await
-        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    if matches!(cli.command, Commands::Voices) {
-        print_voices(cli.global.json)?;
-        return Ok(());
-    }
-
+async fn run(cli: Cli) -> Result<()> {
     let overrides = ConfigOverrides {
-        api_key: cli.global.api_key,
-        base_url: cli.global.base_url,
-        region: cli.global.region,
+        api_key: cli.global.api_key.clone(),
+        base_url: cli.global.base_url.clone(),
+        region: cli.global.region.clone(),
         timeout_secs: cli.global.timeout,
     };
+
+    match cli.command {
+        Commands::Voices => {
+            print_voices(cli.global.json)?;
+            return Ok(());
+        }
+        Commands::Doctor => {
+            let report = run_doctor(&overrides)?;
+            if cli.global.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("mimo-voice doctor (v{})", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "  Config file   : {} ({})",
+                    report.config_path.as_deref().unwrap_or("<none>"),
+                    if report.config_exists {
+                        "loaded"
+                    } else {
+                        "not found"
+                    }
+                );
+                println!(
+                    "  API Key       : {} [{}]",
+                    report.api_key_masked.as_deref().unwrap_or("<missing>"),
+                    report.api_key_source
+                );
+                println!(
+                    "  Endpoint      : {} [{}]",
+                    report.base_url, report.endpoint_source
+                );
+                println!(
+                    "  Defaults      : voice={}, format={}, timeout={}s, retries={}",
+                    report.default_voice,
+                    report.default_format,
+                    report.timeout_secs,
+                    report.max_retries
+                );
+                println!(
+                    "  HTTP mode     : {}",
+                    if report.force_http1 {
+                        "HTTP/1.1 forced"
+                    } else {
+                        "HTTP/2 + HTTP/1.1 auto"
+                    }
+                );
+                println!(
+                    "  Working dir   : {} ({})",
+                    report.cwd,
+                    if report.cwd_writable {
+                        "writable"
+                    } else {
+                        "NOT writable"
+                    }
+                );
+            }
+            return Ok(());
+        }
+        Commands::Dub {
+            script,
+            out_dir,
+            mix_output,
+            gap_ms,
+            voice,
+            instruction,
+            format,
+            jobs,
+            resume,
+            dry_run: true,
+            model,
+        } => {
+            let report = dry_run_dub(&DubOptions {
+                input_path: script,
+                output_dir: out_dir,
+                model: model.unwrap_or_else(|| MODEL_TTS_DEFAULT.to_string()),
+                default_voice: voice.unwrap_or_else(|| "mimo_default".to_string()),
+                default_instruction: instruction,
+                format: format.unwrap_or_else(|| "wav".to_string()),
+                jobs,
+                resume,
+                dry_run: true,
+                mix_output,
+                gap_ms,
+            })
+            .await?;
+
+            if cli.global.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Dry-run preview: {} ({}, {} cues, model={}, format={})",
+                    report.source,
+                    if report.is_srt { "SRT" } else { "script" },
+                    report.total_cues,
+                    report.model,
+                    report.format
+                );
+                println!(
+                    "  Voices ({}) : {}",
+                    report.voices_used.len(),
+                    report.voices_used.join(", ")
+                );
+                if let Some(m) = &report.mix_output {
+                    println!("  Master mix : {m}");
+                }
+                for line in &report.sample_cues {
+                    println!("  {line}");
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let cfg = resolve_config(&overrides)?;
 
-    if matches!(cli.command, Commands::Mcp) {
-        return mcp::serve_stdio(cfg).await;
+    if let Commands::Mcp {
+        workspace,
+        allow_overwrite,
+    } = cli.command
+    {
+        return mcp::serve_stdio(
+            cfg,
+            McpServerOptions {
+                workspace,
+                allow_overwrite,
+            },
+        )
+        .await;
     }
 
     let client = MiMoClient::from_config(&cfg)?;
@@ -231,29 +390,64 @@ async fn main() -> Result<()> {
             instruction,
             format,
             output,
+            stdout,
             stream,
             model,
         } => {
             let text = read_text_or_stdin(text)?;
             let format = normalize_tts_format(format.as_deref().unwrap_or(&cfg.default_format))?;
-            let out_path = output.unwrap_or_else(|| {
-                PathBuf::from(format!("speech.{}", file_extension_for_format(&format)))
-            });
             let voice = voice.unwrap_or_else(|| cfg.default_voice.clone());
             let model =
                 infer_tts_model(model.as_deref().or(cfg.tts_model.as_deref()), false, false);
+            if model.to_ascii_lowercase().contains("voiceclone") {
+                bail!("Use `mimo-voice clone --sample <mp3|wav>` for voice cloning models.");
+            }
+            let voice_opt = if model.to_ascii_lowercase().contains("voicedesign") {
+                None
+            } else {
+                Some(voice)
+            };
+
+            if stdout {
+                let mut out = tokio::io::stdout();
+                let summary = client
+                    .synthesize_stream_to(
+                        TtsRequest {
+                            model,
+                            text,
+                            instruction,
+                            voice: voice_opt,
+                            audio_format: format,
+                            stream: true,
+                        },
+                        &mut out,
+                    )
+                    .await?;
+                eprintln!(
+                    "Streamed {} bytes ({} chunks, model={}, format={}) to stdout",
+                    summary.bytes_written,
+                    summary.streamed_chunks,
+                    summary.model,
+                    summary.audio_format
+                );
+                return Ok(());
+            }
+
+            let out_path = output.unwrap_or_else(|| {
+                PathBuf::from(format!("speech.{}", file_extension_for_format(&format)))
+            });
 
             let resp = client
                 .synthesize(TtsRequest {
                     model,
                     text,
                     instruction,
-                    voice: Some(voice),
+                    voice: voice_opt,
                     audio_format: format,
                     stream,
                 })
                 .await?;
-            write_audio_file(&out_path, &resp.audio_bytes).await?;
+            write_file_atomic(&out_path, &resp.audio_bytes, true).await?;
 
             if cli.global.json {
                 println!(
@@ -277,7 +471,8 @@ async fn main() -> Result<()> {
                     out_path.display(),
                     resp.audio_bytes.len(),
                     resp.model,
-                    describe_voice_for_log(resp.voice.as_deref()).unwrap_or_default()
+                    describe_voice_for_log(resp.voice.as_deref())
+                        .unwrap_or_else(|| "designed".to_string())
                 );
             }
         }
@@ -294,7 +489,7 @@ async fn main() -> Result<()> {
             let out_path = output.unwrap_or_else(|| {
                 PathBuf::from(format!("designed.{}", file_extension_for_format(&format)))
             });
-            let model = model.unwrap_or_else(|| MODEL_TTS_VOICE_DESIGN.to_string());
+            let model = infer_tts_model(model.as_deref(), false, true);
             let combined = combine_instructions(Some(&voice_prompt), instruction.as_deref());
 
             let resp = client
@@ -307,7 +502,7 @@ async fn main() -> Result<()> {
                     stream: false,
                 })
                 .await?;
-            write_audio_file(&out_path, &resp.audio_bytes).await?;
+            write_file_atomic(&out_path, &resp.audio_bytes, true).await?;
 
             if cli.global.json {
                 println!(
@@ -343,7 +538,9 @@ async fn main() -> Result<()> {
             let out_path = output.unwrap_or_else(|| {
                 PathBuf::from(format!("cloned.{}", file_extension_for_format(&format)))
             });
-            let model = model.unwrap_or_else(|| MODEL_TTS_VOICE_CLONE.to_string());
+            ensure_distinct_io_paths(&sample, &out_path)?;
+
+            let model = infer_tts_model(model.as_deref(), true, false);
             let data_uri = encode_voice_clone_data_uri(&sample).await?;
 
             let resp = client
@@ -356,7 +553,7 @@ async fn main() -> Result<()> {
                     stream: false,
                 })
                 .await?;
-            write_audio_file(&out_path, &resp.audio_bytes).await?;
+            write_file_atomic(&out_path, &resp.audio_bytes, true).await?;
 
             if cli.global.json {
                 println!(
@@ -387,6 +584,9 @@ async fn main() -> Result<()> {
             output,
             model,
         } => {
+            if let Some(out_path) = output.as_ref() {
+                ensure_distinct_io_paths(&audio, out_path)?;
+            }
             let encoded = encode_asr_audio(&audio).await?;
             let model = model
                 .or(cfg.asr_model)
@@ -401,10 +601,7 @@ async fn main() -> Result<()> {
                 .await?;
 
             if let Some(out_path) = output.as_ref() {
-                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(out_path, &resp.text).await?;
+                write_file_atomic(out_path, resp.text.as_bytes(), true).await?;
             }
 
             if cli.global.json {
@@ -426,18 +623,21 @@ async fn main() -> Result<()> {
         Commands::Dub {
             script,
             out_dir,
+            mix_output,
+            gap_ms,
             voice,
             instruction,
             format,
             jobs,
             resume,
+            dry_run: _,
             model,
         } => {
             let manifest = run_batch_dub(
                 &client,
                 DubOptions {
                     input_path: script,
-                    output_dir: out_dir,
+                    output_dir: out_dir.clone(),
                     model: model
                         .or(cfg.tts_model)
                         .unwrap_or_else(|| MODEL_TTS_DEFAULT.to_string()),
@@ -446,6 +646,9 @@ async fn main() -> Result<()> {
                     format: format.unwrap_or(cfg.default_format),
                     jobs,
                     resume,
+                    dry_run: false,
+                    mix_output,
+                    gap_ms,
                 },
             )
             .await?;
@@ -454,18 +657,36 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
                 println!(
-                    "Dubbed {} cues ({} generated, {} skipped) -> manifest saved in {}",
+                    "Dubbed {} cues ({} generated, {} skipped, {} failed) -> manifest saved in {}",
                     manifest.total_cues,
                     manifest.generated,
                     manifest.skipped,
-                    PathBuf::from(&manifest.clips[0].output)
-                        .parent()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
+                    manifest.failed,
+                    out_dir.display()
+                );
+                if let Some(mix) = &manifest.mixed {
+                    println!(
+                        "Mixed master WAV -> {} ({} ms, {} Hz, {} ch, {} bytes, {} overflow warnings)",
+                        mix.output,
+                        mix.total_duration_ms,
+                        mix.sample_rate,
+                        mix.channels,
+                        mix.bytes,
+                        mix.overflow_cues
+                    );
+                }
+            }
+
+            if manifest.failed > 0 {
+                bail!(
+                    "{} of {} dubbing cue(s) failed; inspect {}/manifest.json and re-run with --resume.",
+                    manifest.failed,
+                    manifest.total_cues,
+                    out_dir.display()
                 );
             }
         }
-        Commands::Voices | Commands::Mcp => unreachable!(),
+        Commands::Voices | Commands::Doctor | Commands::Mcp { .. } => unreachable!(),
     }
 
     Ok(())

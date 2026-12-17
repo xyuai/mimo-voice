@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
+use tokio::io::AsyncReadExt;
 
 pub const MODEL_TTS_DEFAULT: &str = "mimo-v2.5-tts";
 pub const MODEL_TTS_VOICE_DESIGN: &str = "mimo-v2.5-tts-voicedesign";
@@ -11,6 +12,10 @@ pub const MODEL_ASR_DEFAULT: &str = "mimo-v2.5-asr";
 pub const DEFAULT_VOICE: &str = "mimo_default";
 pub const DEFAULT_FORMAT: &str = "wav";
 pub const VOICE_CLONE_BASE64_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// 10 MiB base64 corresponds to ~7.5 MiB raw audio bytes.
+pub const VOICE_CLONE_RAW_MAX_BYTES: u64 = 7_500_000;
+/// Guard against unbounded memory usage when encoding local files for ASR.
+pub const ASR_RAW_MAX_BYTES: u64 = 25 * 1024 * 1024;
 pub const SUPPORTED_TTS_FORMATS: &[&str] = &["wav", "mp3", "pcm16"];
 
 #[derive(Debug, Clone, Copy)]
@@ -124,22 +129,48 @@ pub fn infer_tts_model(
     }
 }
 
-pub async fn encode_voice_clone_data_uri(path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(path)
+async fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let meta = tokio::fs::metadata(path)
         .await
-        .with_context(|| format!("Failed to read voice clone sample {}", path.display()))?;
-    if bytes.is_empty() {
-        bail!("Voice clone sample {} is empty.", path.display());
+        .with_context(|| format!("Failed to inspect {label} '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("{label} '{}' must be a regular file.", path.display());
     }
-    let encoded = general_purpose::STANDARD.encode(bytes);
-    if encoded.len() > VOICE_CLONE_BASE64_MAX_BYTES {
+    if meta.len() == 0 {
+        bail!("{label} '{}' is empty.", path.display());
+    }
+    if meta.len() > max_bytes {
         bail!(
-            "Voice clone sample exceeds 10 MB base64 limit ({} bytes > {} bytes).",
-            encoded.len(),
-            VOICE_CLONE_BASE64_MAX_BYTES
+            "{label} '{}' is too large ({} bytes > limit {} bytes).",
+            path.display(),
+            meta.len(),
+            max_bytes
         );
     }
 
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Failed to open {label} '{}'", path.display()))?;
+    let mut limited = file.take(max_bytes + 1);
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("Failed to read {label} '{}'", path.display()))?;
+    if bytes.is_empty() {
+        bail!("{label} '{}' is empty.", path.display());
+    }
+    if (bytes.len() as u64) > max_bytes {
+        bail!(
+            "{label} '{}' exceeded maximum allowed size of {} bytes during read.",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(bytes)
+}
+
+pub async fn encode_voice_clone_data_uri(path: &Path) -> Result<String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -152,6 +183,17 @@ pub async fn encode_voice_clone_data_uri(path: &Path) -> Result<String> {
             "Unsupported voice clone sample extension '.{other}'. Xiaomi MiMo-V2.5 voice cloning accepts .mp3 or .wav."
         ),
     };
+
+    let bytes =
+        read_regular_file_bounded(path, VOICE_CLONE_RAW_MAX_BYTES, "Voice clone sample").await?;
+    let encoded = general_purpose::STANDARD.encode(bytes);
+    if encoded.len() > VOICE_CLONE_BASE64_MAX_BYTES {
+        bail!(
+            "Voice clone sample exceeds 10 MiB base64 limit ({} bytes > {} bytes).",
+            encoded.len(),
+            VOICE_CLONE_BASE64_MAX_BYTES
+        );
+    }
     Ok(format!("data:{mime};base64,{encoded}"))
 }
 
@@ -163,13 +205,6 @@ pub struct EncodedAsrAudio {
 }
 
 pub async fn encode_asr_audio(path: &Path) -> Result<EncodedAsrAudio> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("Failed to read audio file {}", path.display()))?;
-    if bytes.is_empty() {
-        bail!("Audio file {} is empty.", path.display());
-    }
-    let raw_bytes = bytes.len();
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -186,6 +221,9 @@ pub async fn encode_asr_audio(path: &Path) -> Result<EncodedAsrAudio> {
             "Unsupported audio extension '.{other}' for ASR. Use .mp3, .wav, .flac, .ogg, .m4a, or .webm."
         ),
     };
+
+    let bytes = read_regular_file_bounded(path, ASR_RAW_MAX_BYTES, "Audio file").await?;
+    let raw_bytes = bytes.len();
     let encoded = general_purpose::STANDARD.encode(bytes);
     Ok(EncodedAsrAudio {
         data_uri: format!("data:{mime};base64,{encoded}"),
@@ -243,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encodes_clone_and_asr_audio() {
+    async fn encodes_clone_and_asr_audio_with_guards() {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("sample.wav");
         tokio::fs::write(&wav, b"RIFFdemo").await.unwrap();
@@ -259,5 +297,9 @@ mod tests {
         let bad = dir.path().join("bad.ogg");
         tokio::fs::write(&bad, b"OggS").await.unwrap();
         assert!(encode_voice_clone_data_uri(&bad).await.is_err());
+
+        let empty = dir.path().join("empty.wav");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        assert!(encode_asr_audio(&empty).await.is_err());
     }
 }
