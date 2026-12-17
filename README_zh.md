@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml/badge.svg)](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xyuai/mimo-voice?style=flat-square&color=f472b6)](https://github.com/xyuai/mimo-voice/releases)
+[![Glama MCP Directory](https://img.shields.io/badge/Glama-MCP%20Directory-10b981?style=flat-square)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](./LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B%20Single%20Binary-a78bfa?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
@@ -59,6 +60,13 @@ mimo-voice asr ./meeting.mp3 -o transcript.txt
 ## 接入 AI 编程助手（沙箱化 MCP Server）
 
 建议始终通过 `--workspace` 指定独立音频目录，限制 Agent 仅在该目录内读写文件（拦截路径穿越、UNC/ADS 路径与符号链接）。默认以**严格禁覆盖模式**运行（除非服务端显式加 `--allow-overwrite`，否则工具参数传 `overwrite: true` 也会被拒）；`mimo_dub` 限定 `.srt`/`.txt`/`.md`（≤ 256 KiB、≤ 100 条 cue）并在 WAV 混音分配前强制执行时长与内存预算：
+
+### 在 Glama MCP 目录在线查看与调试
+
+`mimo-voice` 已收录至 [Glama MCP 目录](https://glama.ai/mcp/servers/xyuai/mimo-voice)，本地安装前你可以直接：
+
+- 在 [Glama（`xyuai/mimo-voice`）](https://glama.ai/mcp/servers/xyuai/mimo-voice) 浏览工具定义与质量评分；
+- 使用 [Glama MCP Inspector](https://glama.ai/mcp/inspector) 在线测试 MCP 协议。
 
 ### Codex CLI（`~/.codex/config.toml`）
 

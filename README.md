@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml/badge.svg)](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xyuai/mimo-voice?style=flat-square&color=f472b6)](https://github.com/xyuai/mimo-voice/releases)
+[![Glama MCP Directory](https://img.shields.io/badge/Glama-MCP%20Directory-10b981?style=flat-square)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](./LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B%20Single%20Binary-a78bfa?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
@@ -116,6 +117,13 @@ mimo-voice asr ./demo.wav --prompt "Keep Rust, MCP, and MiMo terms accurate." -o
 ## Sandboxed MCP Server (`mimo-voice mcp`)
 
 Always pin `--workspace` to a dedicated audio directory so AI agents can only read/write inside that folder (parent traversal, UNC/ADS paths, and symlink escapes are rejected). By default the server runs in **strict no-overwrite mode** (even `overwrite: true` in a tool call is rejected unless the server is explicitly started with `--allow-overwrite`), `mimo_dub` limits scripts to `.srt`/`.txt`/`.md` (`<= 256 KiB`, `<= 100 cues`), and WAV mixing enforces pre-allocation duration/memory budgets.
+
+### Try Online on Glama MCP Directory
+
+`mimo-voice` is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/xyuai/mimo-voice). Before installing locally, you can:
+
+- Browse the server's tools, metadata, and quality score on [Glama (`xyuai/mimo-voice`)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
+- Test and inspect the MCP protocol online using [Glama MCP Inspector](https://glama.ai/mcp/inspector)
 
 ### Exposed Tools
 
