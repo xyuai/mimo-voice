@@ -9,9 +9,9 @@ use serde_json::json;
 use mimo_voice::client::{AsrRequest, MiMoClient, TtsRequest};
 use mimo_voice::config::{
     BASE_URL_PAYG, BASE_URL_TOKEN_PLAN_AMS, BASE_URL_TOKEN_PLAN_CN, BASE_URL_TOKEN_PLAN_SGP,
-    ConfigOverrides, resolve_config, run_doctor,
+    ConfigOverrides, FileConfig, resolve_config, run_doctor,
 };
-use mimo_voice::dub::{DubOptions, dry_run_dub, run_batch_dub};
+use mimo_voice::dub::{CLI_MAX_CUES, CLI_MAX_SCRIPT_BYTES, DubOptions, dry_run_dub, run_batch_dub};
 use mimo_voice::fs_safe::{ensure_distinct_io_paths, write_file_atomic};
 use mimo_voice::mcp::{self, McpServerOptions};
 use mimo_voice::models::{
@@ -19,12 +19,13 @@ use mimo_voice::models::{
     MODEL_TTS_VOICE_DESIGN, combine_instructions, describe_voice_for_log, encode_asr_audio,
     encode_voice_clone_data_uri, file_extension_for_format, infer_tts_model, normalize_tts_format,
 };
+use mimo_voice::wav::MixBudget;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "mimo-voice",
     version,
-    about = "Single-binary Rust CLI & stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, SRT Timeline Dubbing/Mixing, and ASR",
+    about = "Single-binary Rust CLI & sandboxed stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, SRT Timeline Dubbing/Mixing, and ASR",
     long_about = None
 )]
 struct Cli {
@@ -140,7 +141,7 @@ enum Commands {
         #[arg(short = 'm', long)]
         model: Option<String>,
     },
-    /// Batch-dub an .srt subtitle or `[Voice] Line` dialogue script and optionally mix onto one master WAV timeline
+    /// Batch-dub an .srt/.txt/.md script and optionally mix onto one master WAV timeline
     Dub {
         /// Path to an .srt subtitle or plain text / markdown dialogue script
         script: PathBuf,
@@ -165,10 +166,10 @@ enum Commands {
         /// Max concurrent synthesis requests (1..=8)
         #[arg(short = 'j', long, default_value_t = 2)]
         jobs: usize,
-        /// Skip unchanged clips verified by SHA-256 cue fingerprint and file hash
+        /// Skip unchanged clips verified by SHA-256 cue fingerprint and WAV integrity check
         #[arg(long)]
         resume: bool,
-        /// Preview cues, voices, and estimated API calls without sending any network requests
+        /// Preview cues, reusable clips, voices, and estimated API calls without network requests
         #[arg(long)]
         dry_run: bool,
         /// Model override (default: mimo-v2.5-tts)
@@ -184,7 +185,7 @@ enum Commands {
         /// Workspace directory that bounds all MCP file reads and writes (default: current directory)
         #[arg(short = 'w', long, default_value = ".")]
         workspace: PathBuf,
-        /// Allow MCP tools to overwrite existing files by default
+        /// Permit MCP tools to overwrite existing files (ceiling: disabled by default)
         #[arg(long)]
         allow_overwrite: bool,
     },
@@ -224,10 +225,11 @@ fn read_text_or_stdin(arg: Option<String>) -> Result<String> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_mode = cli.global.json;
+    let is_stdout_audio = matches!(cli.command, Commands::Say { stdout: true, .. });
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
-            if json_mode {
+            if json_mode && !is_stdout_audio {
                 let payload = json!({
                     "ok": false,
                     "error": format!("{err:#}"),
@@ -244,7 +246,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> Result<ExitCode> {
     let overrides = ConfigOverrides {
         api_key: cli.global.api_key.clone(),
         base_url: cli.global.base_url.clone(),
@@ -255,7 +257,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Voices => {
             print_voices(cli.global.json)?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Commands::Doctor => {
             let report = run_doctor(&overrides)?;
@@ -306,7 +308,7 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 );
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Commands::Dub {
             script,
@@ -321,17 +323,28 @@ async fn run(cli: Cli) -> Result<()> {
             dry_run: true,
             model,
         } => {
+            let (_, _, file_cfg) = FileConfig::load_default()?;
             let report = dry_run_dub(&DubOptions {
                 input_path: script,
                 output_dir: out_dir,
-                model: model.unwrap_or_else(|| MODEL_TTS_DEFAULT.to_string()),
-                default_voice: voice.unwrap_or_else(|| "mimo_default".to_string()),
+                model: model
+                    .or(file_cfg.tts_model)
+                    .unwrap_or_else(|| MODEL_TTS_DEFAULT.to_string()),
+                default_voice: voice
+                    .or(file_cfg.default_voice)
+                    .unwrap_or_else(|| "mimo_default".to_string()),
                 default_instruction: instruction,
-                format: format.unwrap_or_else(|| "wav".to_string()),
+                format: format
+                    .or(file_cfg.default_format)
+                    .unwrap_or_else(|| "wav".to_string()),
                 jobs,
                 resume,
                 dry_run: true,
+                allow_overwrite: true,
+                max_script_bytes: CLI_MAX_SCRIPT_BYTES,
+                max_cues: CLI_MAX_CUES,
                 mix_output,
+                mix_budget: MixBudget::default(),
                 gap_ms,
             })
             .await?;
@@ -340,26 +353,31 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Dry-run preview: {} ({}, {} cues, model={}, format={})",
+                    "Dry-run preview: {} ({}, model={}, format={})",
                     report.source,
                     if report.is_srt { "SRT" } else { "script" },
-                    report.total_cues,
                     report.model,
                     report.format
                 );
+                println!("  Total cues         : {}", report.total_cues);
+                println!("  Reusable clips     : {}", report.reusable_clips);
+                println!("  New API requests   : {}", report.new_api_requests);
+                if let Some(ms) = report.estimated_timeline_ms {
+                    println!("  Estimated timeline : {} ms", ms);
+                }
                 println!(
-                    "  Voices ({}) : {}",
+                    "  Voices ({})         : {}",
                     report.voices_used.len(),
                     report.voices_used.join(", ")
                 );
                 if let Some(m) = &report.mix_output {
-                    println!("  Master mix : {m}");
+                    println!("  Master mix         : {m}");
                 }
                 for line in &report.sample_cues {
                     println!("  {line}");
                 }
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
@@ -371,14 +389,15 @@ async fn run(cli: Cli) -> Result<()> {
         allow_overwrite,
     } = cli.command
     {
-        return mcp::serve_stdio(
+        mcp::serve_stdio(
             cfg,
             McpServerOptions {
                 workspace,
                 allow_overwrite,
             },
         )
-        .await;
+        .await?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let client = MiMoClient::from_config(&cfg)?;
@@ -394,6 +413,9 @@ async fn run(cli: Cli) -> Result<()> {
             stream,
             model,
         } => {
+            if stdout && cli.global.json {
+                bail!("Cannot combine --stdout (raw audio pipe) with --json.");
+            }
             let text = read_text_or_stdin(text)?;
             let format = normalize_tts_format(format.as_deref().unwrap_or(&cfg.default_format))?;
             let voice = voice.unwrap_or_else(|| cfg.default_voice.clone());
@@ -430,7 +452,7 @@ async fn run(cli: Cli) -> Result<()> {
                     summary.model,
                     summary.audio_format
                 );
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
 
             let out_path = output.unwrap_or_else(|| {
@@ -647,49 +669,67 @@ async fn run(cli: Cli) -> Result<()> {
                     jobs,
                     resume,
                     dry_run: false,
+                    allow_overwrite: true,
+                    max_script_bytes: CLI_MAX_SCRIPT_BYTES,
+                    max_cues: CLI_MAX_CUES,
                     mix_output,
+                    mix_budget: MixBudget::default(),
                     gap_ms,
                 },
             )
             .await?;
 
+            let failed_overall = manifest.failed > 0 || manifest.mix_status == "failed";
+
             if cli.global.json {
-                println!("{}", serde_json::to_string_pretty(&manifest)?);
-            } else {
                 println!(
-                    "Dubbed {} cues ({} generated, {} skipped, {} failed) -> manifest saved in {}",
-                    manifest.total_cues,
-                    manifest.generated,
-                    manifest.skipped,
-                    manifest.failed,
-                    out_dir.display()
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": !failed_overall,
+                        "manifest": manifest,
+                    }))?
                 );
-                if let Some(mix) = &manifest.mixed {
-                    println!(
-                        "Mixed master WAV -> {} ({} ms, {} Hz, {} ch, {} bytes, {} overflow warnings)",
-                        mix.output,
-                        mix.total_duration_ms,
-                        mix.sample_rate,
-                        mix.channels,
-                        mix.bytes,
-                        mix.overflow_cues
-                    );
-                }
+                return Ok(if failed_overall {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                });
             }
 
-            if manifest.failed > 0 {
-                bail!(
-                    "{} of {} dubbing cue(s) failed; inspect {}/manifest.json and re-run with --resume.",
-                    manifest.failed,
-                    manifest.total_cues,
+            println!(
+                "Dubbed {} cues ({} generated, {} skipped, {} failed) -> manifest saved in {}",
+                manifest.total_cues,
+                manifest.generated,
+                manifest.skipped,
+                manifest.failed,
+                out_dir.display()
+            );
+            if let Some(mix) = &manifest.mixed {
+                println!(
+                    "Mixed master WAV -> {} ({} ms, {} Hz, {} ch, {} bytes, {} clipped, {} overflow warnings)",
+                    mix.output,
+                    mix.total_duration_ms,
+                    mix.sample_rate,
+                    mix.channels,
+                    mix.bytes,
+                    mix.clipped_samples,
+                    mix.overflow_cues
+                );
+            } else if let Some(err) = &manifest.mix_error {
+                eprintln!(
+                    "Mixing failed (generated clips were preserved in {}/manifest.json): {err}",
                     out_dir.display()
                 );
+            }
+
+            if failed_overall {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Voices | Commands::Doctor | Commands::Mcp { .. } => unreachable!(),
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_voices(as_json: bool) -> Result<()> {

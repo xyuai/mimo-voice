@@ -22,12 +22,12 @@ English | [简体中文](./README_zh.md)
 `mimo-voice` turns Xiaomi's **MiMo-V2.5** speech stack into a production-ready creator CLI and trustworthy AI agent tool:
 
 - **Pure-Rust SRT Timeline Dubbing & Mixing (`dub --mix`)** — turn any `.srt` subtitle file or `[Voice | instruction]` dialogue script into both numbered clips and a **single master WAV timeline track** with automatic millisecond silence alignment, overflow-window warnings, SHA-256 fingerprint `--resume`, atomic writes, and zero-cost `--dry-run` previews.
-- **True Low-Latency Streaming Pipe (`say --stream --stdout`)** — stream decoded SSE audio chunks straight to `stdout` as they arrive (with diagnostics on `stderr`) for instant playback or scripting pipelines.
+- **True Low-Latency Streaming Pipe (`say --stream --stdout`)** — stream decoded SSE audio chunks straight to `stdout` as they arrive (diagnostics on `stderr`). **`-f pcm16` is recommended for streaming**; WAV/MP3 container streaming is experimental depending on upstream framing.
 - **Full MiMo-V2.5 Speech Stack (`say`, `design`, `clone`, `asr`)** — built-in voices + style/singing tags (`mimo-v2.5-tts`), natural-language Voice Design (`mimo-v2.5-tts-voicedesign`), `.mp3`/`.wav` Voice Cloning (`mimo-v2.5-tts-voiceclone`, <= 7.5 MiB raw / 10 MiB base64), and **MiMo-V2.5-ASR** (`mimo-v2.5-asr`: ZH/EN code-switching, Cantonese/Wu/Hokkien/Sichuanese dialects, song lyrics, noisy audio).
 - **Sandboxed Concurrent MCP Server (`mimo-voice mcp --workspace ./audio`)** — exposes 6 tools (`mimo_tts`, `mimo_voice_design`, `mimo_voice_clone`, `mimo_asr`, `mimo_dub`, `mimo_voices`) with strict workspace path confinement, no-overwrite protection, unique filenames, concurrent `ping`/cancellation support, and MCP `2025-03-26` / `2024-11-05` negotiation.
 - **1-Minute Diagnostics (`mimo-voice doctor`)** — inspect config file status, masked API key source, layered endpoint precedence (`CLI > ENV > config.toml > tp-* auto`), and directory permissions.
 
-> **Privacy & Billing Notice:** Audio files passed to `asr` or `clone` are uploaded to the configured Xiaomi MiMo cloud API endpoint. Requests incur usage against your Token Plan or pay-as-you-go balance; ensure you have consent for any voice cloning reference sample.
+> **Privacy & Billing Notice:** Audio files passed to `asr` or `clone`, as well as subtitle/script lines passed to `dub`, are sent to the configured Xiaomi MiMo cloud API endpoint. Requests incur usage against your Token Plan or pay-as-you-go balance; ensure you have consent for any voice cloning reference sample.
 
 ---
 
@@ -115,7 +115,7 @@ mimo-voice asr ./demo.wav --prompt "Keep Rust, MCP, and MiMo terms accurate." -o
 
 ## Sandboxed MCP Server (`mimo-voice mcp`)
 
-Always pin `--workspace` so AI agents can only read/write audio strictly inside that directory (path traversal and symlink escapes are blocked, and existing files are protected unless `overwrite: true` or `--allow-overwrite` is set).
+Always pin `--workspace` to a dedicated audio directory so AI agents can only read/write inside that folder (parent traversal, UNC/ADS paths, and symlink escapes are rejected). By default the server runs in **strict no-overwrite mode** (even `overwrite: true` in a tool call is rejected unless the server is explicitly started with `--allow-overwrite`), `mimo_dub` limits scripts to `.srt`/`.txt`/`.md` (`<= 256 KiB`, `<= 100 cues`), and WAV mixing enforces pre-allocation duration/memory budgets.
 
 ### Exposed Tools
 
