@@ -63,6 +63,10 @@ mimo-voice asr ./meeting.mp3 -o transcript.txt
 
 ### 在 Glama MCP 目录在线查看与调试
 
+<a href="https://glama.ai/mcp/servers/xyuai/mimo-voice">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/xyuai/mimo-voice/badges/card.svg" alt="mimo-voice MCP server" />
+</a>
+
 `mimo-voice` 已收录至 [Glama MCP 目录](https://glama.ai/mcp/servers/xyuai/mimo-voice)，本地安装前你可以直接：
 
 - 在 [Glama（`xyuai/mimo-voice`）](https://glama.ai/mcp/servers/xyuai/mimo-voice) 浏览工具定义与质量评分；

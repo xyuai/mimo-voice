@@ -120,6 +120,10 @@ Always pin `--workspace` to a dedicated audio directory so AI agents can only re
 
 ### Try Online on Glama MCP Directory
 
+<a href="https://glama.ai/mcp/servers/xyuai/mimo-voice">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/xyuai/mimo-voice/badges/card.svg" alt="mimo-voice MCP server" />
+</a>
+
 `mimo-voice` is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/xyuai/mimo-voice). Before installing locally, you can:
 
 - Browse the server's tools, metadata, and quality score on [Glama (`xyuai/mimo-voice`)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
