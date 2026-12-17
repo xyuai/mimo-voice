@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml/badge.svg)](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xyuai/mimo-voice?style=flat-square&color=f472b6)](https://github.com/xyuai/mimo-voice/releases)
-[![Glama MCP Directory](https://img.shields.io/badge/Glama-MCP%20Directory-10b981?style=flat-square)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
+[![xyuai/mimo-voice MCP server](https://glama.ai/mcp/servers/xyuai/mimo-voice/badges/score.svg)](https://glama.ai/mcp/servers/xyuai/mimo-voice)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](./LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B%20Single%20Binary-a78bfa?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
