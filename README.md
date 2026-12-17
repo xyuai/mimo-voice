@@ -4,6 +4,7 @@
 
 **Zero-dependency Rust CLI & native stdio MCP server for Xiaomi MiMo-V2.5 Audio (TTS · Voice Design · Voice Cloning · Batch Dubbing · ASR)**
 
+[![CI](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml/badge.svg)](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xyuai/mimo-voice?style=flat-square&color=f472b6)](https://github.com/xyuai/mimo-voice/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Single%20Binary-a78bfa?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)

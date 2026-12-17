@@ -4,6 +4,7 @@
 
 **零依赖 Rust 单二进制 CLI 与原生 stdio MCP Server —— 完整支持小米 MiMo-V2.5 语音合成、声音设计、声音克隆、批量字幕配音与语音识别（ASR）**
 
+[![CI](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml/badge.svg)](https://github.com/xyuai/mimo-voice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xyuai/mimo-voice?style=flat-square&color=f472b6)](https://github.com/xyuai/mimo-voice/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8?style=flat-square)](./LICENSE)
 
