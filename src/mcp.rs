@@ -47,8 +47,8 @@ struct InflightEntry {
 
 #[derive(Clone)]
 pub struct McpState {
-    client: MiMoClient,
-    cfg: ResolvedConfig,
+    client: Option<MiMoClient>,
+    cfg: Option<ResolvedConfig>,
     jail: WorkspaceJail,
     allow_overwrite_ceiling: bool,
     lifecycle: Arc<AtomicU8>,
@@ -58,8 +58,8 @@ pub struct McpState {
 }
 
 impl McpState {
-    pub fn new(cfg: ResolvedConfig, opts: McpServerOptions) -> Result<Self> {
-        let client = MiMoClient::from_config(&cfg)?;
+    pub fn new(cfg: Option<ResolvedConfig>, opts: McpServerOptions) -> Result<Self> {
+        let client = cfg.as_ref().map(MiMoClient::from_config).transpose()?;
         let jail = WorkspaceJail::new(opts.workspace)?;
         Ok(Self {
             client,
@@ -71,6 +71,22 @@ impl McpState {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS)),
         })
+    }
+
+    fn require_client(&self) -> std::result::Result<(&MiMoClient, &ResolvedConfig), ToolError> {
+        match (&self.client, &self.cfg) {
+            (Some(client), Some(cfg)) => Ok((client, cfg)),
+            _ => Err(ToolError::Execution(anyhow::anyhow!(
+                "Missing Xiaomi MiMo API key. Set MIMO_API_KEY (or XIAOMI_MIMO_API_KEY), pass --api-key, or configure ~/.mimo-voice/config.toml before calling cloud audio tools."
+            ))),
+        }
+    }
+
+    fn default_format(&self) -> &str {
+        self.cfg
+            .as_ref()
+            .map(|c| c.default_format.as_str())
+            .unwrap_or("wav")
     }
 
     fn resolve_overwrite(&self, requested: Option<bool>) -> std::result::Result<bool, ToolError> {
@@ -133,7 +149,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8(buf)?))
 }
 
-pub async fn serve_stdio(cfg: ResolvedConfig, opts: McpServerOptions) -> Result<()> {
+pub async fn serve_stdio(cfg: Option<ResolvedConfig>, opts: McpServerOptions) -> Result<()> {
     let state = Arc::new(McpState::new(cfg, opts)?);
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
@@ -658,7 +674,8 @@ async fn dispatch_tool(
                 payload: json!({
                     "workspace": state.jail.root().display().to_string(),
                     "allow_overwrite": state.allow_overwrite_ceiling,
-                    "base_url": state.client.base_url(),
+                    "api_key_configured": state.client.is_some(),
+                    "base_url": state.client.as_ref().map(|c| c.base_url()),
                     "models": {
                         "tts": MODEL_TTS_DEFAULT,
                         "voice_design": MODEL_TTS_VOICE_DESIGN,
@@ -685,28 +702,28 @@ async fn dispatch_tool(
                 ],
             )?;
             let text = req_str(args, "text")?;
-            let format_raw = opt_str(args, "format")?.unwrap_or(&state.cfg.default_format);
+            let format_raw = opt_str(args, "format")?.unwrap_or(state.default_format());
             let format = normalize_tts_format(format_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
             let output =
                 resolve_mcp_output(&state.jail, opt_str(args, "output")?, "mimo_tts", &format)?;
             let overwrite = state.resolve_overwrite(opt_bool(args, "overwrite")?)?;
-            let voice = opt_str(args, "voice")?
-                .map(str::to_string)
-                .unwrap_or_else(|| state.cfg.default_voice.clone());
-            let model = infer_tts_model(
-                opt_str(args, "model")?.or(state.cfg.tts_model.as_deref()),
-                false,
-                false,
-            );
+            let voice_arg = opt_str(args, "voice")?;
+            let model_arg = opt_str(args, "model")?;
+            let instruction = opt_str(args, "instruction")?.map(str::to_string);
             let stream = opt_bool(args, "stream")?.unwrap_or(false);
 
-            let resp = state
-                .client
+            let (client, cfg) = state.require_client()?;
+            let voice = voice_arg
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_voice.clone());
+            let model = infer_tts_model(model_arg.or(cfg.tts_model.as_deref()), false, false);
+
+            let resp = client
                 .synthesize(TtsRequest {
                     model,
                     text: text.to_string(),
-                    instruction: opt_str(args, "instruction")?.map(str::to_string),
+                    instruction,
                     voice: Some(voice),
                     audio_format: format,
                     stream,
@@ -746,7 +763,7 @@ async fn dispatch_tool(
             )?;
             let text = req_str(args, "text")?;
             let voice_prompt = req_str(args, "voice_prompt")?;
-            let format_raw = opt_str(args, "format")?.unwrap_or(&state.cfg.default_format);
+            let format_raw = opt_str(args, "format")?.unwrap_or(state.default_format());
             let format = normalize_tts_format(format_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
             let output = resolve_mcp_output(
@@ -760,8 +777,8 @@ async fn dispatch_tool(
             let instruction =
                 combine_instructions(Some(voice_prompt), opt_str(args, "instruction")?);
 
-            let resp = state
-                .client
+            let (client, _) = state.require_client()?;
+            let resp = client
                 .synthesize(TtsRequest {
                     model,
                     text: text.to_string(),
@@ -807,7 +824,7 @@ async fn dispatch_tool(
                 .jail
                 .resolve_existing_file(sample_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
-            let format_raw = opt_str(args, "format")?.unwrap_or(&state.cfg.default_format);
+            let format_raw = opt_str(args, "format")?.unwrap_or(state.default_format());
             let format = normalize_tts_format(format_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
             let output =
@@ -816,16 +833,18 @@ async fn dispatch_tool(
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
             let overwrite = state.resolve_overwrite(opt_bool(args, "overwrite")?)?;
             let model = infer_tts_model(opt_str(args, "model")?, true, false);
+            let instruction = opt_str(args, "instruction")?.map(str::to_string);
+
+            let (client, _) = state.require_client()?;
             let data_uri = encode_voice_clone_data_uri(&sample_path)
                 .await
                 .map_err(ToolError::Execution)?;
 
-            let resp = state
-                .client
+            let resp = client
                 .synthesize(TtsRequest {
                     model,
                     text: text.to_string(),
-                    instruction: opt_str(args, "instruction")?.map(str::to_string),
+                    instruction,
                     voice: Some(data_uri),
                     audio_format: format,
                     stream: false,
@@ -856,20 +875,23 @@ async fn dispatch_tool(
                 .jail
                 .resolve_existing_file(audio_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
-            let model = opt_str(args, "model")?
+            let model_arg = opt_str(args, "model")?;
+            let prompt = opt_str(args, "prompt")?.map(str::to_string);
+
+            let (client, cfg) = state.require_client()?;
+            let model = model_arg
                 .map(str::to_string)
-                .or_else(|| state.cfg.asr_model.clone())
+                .or_else(|| cfg.asr_model.clone())
                 .unwrap_or_else(|| MODEL_ASR_DEFAULT.to_string());
             let audio = encode_asr_audio(&audio_path)
                 .await
                 .map_err(ToolError::Execution)?;
 
-            let resp = state
-                .client
+            let resp = client
                 .transcribe(AsrRequest {
                     model,
                     audio,
-                    prompt: opt_str(args, "prompt")?.map(str::to_string),
+                    prompt,
                 })
                 .await
                 .map_err(ToolError::Execution)?;
@@ -926,7 +948,7 @@ async fn dispatch_tool(
                 None => None,
             };
 
-            let format_raw = opt_str(args, "format")?.unwrap_or(&state.cfg.default_format);
+            let format_raw = opt_str(args, "format")?.unwrap_or(state.default_format());
             let format = normalize_tts_format(format_raw)
                 .map_err(|e| ToolError::InvalidParams(e.to_string()))?;
             let jobs_u64 = opt_u64(args, "jobs")?.unwrap_or(2);
@@ -943,22 +965,27 @@ async fn dispatch_tool(
             }
             let resume = opt_bool(args, "resume")?.unwrap_or(true);
             let overwrite = state.resolve_overwrite(opt_bool(args, "overwrite")?)?;
-            let model = opt_str(args, "model")?
+            let model_arg = opt_str(args, "model")?;
+            let voice_arg = opt_str(args, "voice")?;
+            let default_instruction = opt_str(args, "instruction")?.map(str::to_string);
+
+            let (client, cfg) = state.require_client()?;
+            let model = model_arg
                 .map(str::to_string)
-                .or_else(|| state.cfg.tts_model.clone())
+                .or_else(|| cfg.tts_model.clone())
                 .unwrap_or_else(|| MODEL_TTS_DEFAULT.to_string());
-            let voice = opt_str(args, "voice")?
+            let voice = voice_arg
                 .map(str::to_string)
-                .unwrap_or_else(|| state.cfg.default_voice.clone());
+                .unwrap_or_else(|| cfg.default_voice.clone());
 
             let manifest = run_batch_dub(
-                &state.client,
+                client,
                 DubOptions {
                     input_path: script_path,
                     output_dir: out_dir.clone(),
                     model,
                     default_voice: voice,
-                    default_instruction: opt_str(args, "instruction")?.map(str::to_string),
+                    default_instruction,
                     format,
                     jobs: jobs_u64 as usize,
                     resume,
@@ -1140,7 +1167,7 @@ mod tests {
             force_http1: false,
         };
         McpState::new(
-            cfg,
+            Some(cfg),
             McpServerOptions {
                 workspace,
                 allow_overwrite,
@@ -1280,5 +1307,58 @@ mod tests {
                 .unwrap();
         assert_eq!(summary["failed"], 1);
         assert!(summary.get("clips").is_none()); // Does not echo full script text
+    }
+
+    #[tokio::test]
+    async fn mcp_supports_keyless_inspection_and_errors_cleanly_on_cloud_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = McpState::new(
+            None,
+            McpServerOptions {
+                workspace: dir.path().to_path_buf(),
+                allow_overwrite: false,
+            },
+        )
+        .unwrap();
+        handshake(&state).await;
+
+        let list = handle_raw_message(r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#, &state)
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+
+        let voices = handle_raw_message(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"mimo_voices","arguments":{}}}"#,
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(voices["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(voices["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["api_key_configured"], false);
+        assert!(body["base_url"].is_null());
+
+        // Invalid params still return -32602 even when no API key is configured.
+        let invalid = handle_raw_message(
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"mimo_tts","arguments":{"text":"Hi","overwrite":true}}}"#,
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
+
+        // Valid cloud tool call without an API key returns isError: true with a clear setup hint.
+        let missing_key = handle_raw_message(
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"mimo_tts","arguments":{"text":"Hi"}}}"#,
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_key["result"]["isError"], true);
+        let err_text = missing_key["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(err_text.contains("MIMO_API_KEY"));
     }
 }

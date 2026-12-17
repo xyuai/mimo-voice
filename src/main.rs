@@ -9,7 +9,7 @@ use serde_json::json;
 use mimo_voice::client::{AsrRequest, MiMoClient, TtsRequest};
 use mimo_voice::config::{
     BASE_URL_PAYG, BASE_URL_TOKEN_PLAN_AMS, BASE_URL_TOKEN_PLAN_CN, BASE_URL_TOKEN_PLAN_SGP,
-    ConfigOverrides, FileConfig, resolve_config, run_doctor,
+    ConfigOverrides, FileConfig, resolve_config, resolve_config_optional_key, run_doctor,
 };
 use mimo_voice::dub::{CLI_MAX_CUES, CLI_MAX_SCRIPT_BYTES, DubOptions, dry_run_dub, run_batch_dub};
 use mimo_voice::fs_safe::{ensure_distinct_io_paths, write_file_atomic};
@@ -382,13 +382,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         _ => {}
     }
 
-    let cfg = resolve_config(&overrides)?;
-
     if let Commands::Mcp {
         workspace,
         allow_overwrite,
     } = cli.command
     {
+        let cfg = resolve_config_optional_key(&overrides)?;
         mcp::serve_stdio(
             cfg,
             McpServerOptions {
@@ -399,6 +398,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         .await?;
         return Ok(ExitCode::SUCCESS);
     }
+
+    let cfg = resolve_config(&overrides)?;
 
     let client = MiMoClient::from_config(&cfg)?;
 

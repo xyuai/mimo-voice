@@ -66,6 +66,12 @@ pub struct DoctorReport {
 
 impl FileConfig {
     pub fn default_path() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("MIMO_CONFIG") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
         dirs::home_dir().map(|home| home.join(".mimo-voice").join("config.toml"))
     }
 
@@ -234,6 +240,14 @@ pub fn resolve_config(overrides: &ConfigOverrides) -> Result<ResolvedConfig> {
         max_retries: file_cfg.max_retries.unwrap_or(2),
         force_http1: force_http1_from_env(),
     })
+}
+
+pub fn resolve_config_optional_key(overrides: &ConfigOverrides) -> Result<Option<ResolvedConfig>> {
+    match resolve_config(overrides) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(err) if err.to_string().contains("Missing Xiaomi MiMo API key") => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn run_doctor(overrides: &ConfigOverrides) -> Result<DoctorReport> {
