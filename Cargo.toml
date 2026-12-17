@@ -1,0 +1,38 @@
+[package]
+name = "mimo-voice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Zero-dependency Rust CLI & stdio MCP server for Xiaomi MiMo-V2.5 TTS, Voice Design, Voice Cloning, Batch Dubbing, and ASR"
+license = "MIT"
+repository = "https://github.com/xyuai/mimo-voice"
+homepage = "https://github.com/xyuai/mimo-voice"
+readme = "README.md"
+keywords = ["xiaomi", "mimo", "tts", "asr", "mcp"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[[bin]]
+name = "mimo-voice"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["fs", "io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3.19"
+wiremock = "0.6"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,18 @@
+# Example ~/.mimo-voice/config.toml
+# API key (Token Plan keys start with `tp-`; pay-as-you-go keys use api.xiaomimimo.com)
+# api_key = "tp-your-token-plan-key"
+
+# Optional region override: cn | sgp | ams | payg
+region = "cn"
+
+# Optional explicit base URL override
+# base_url = "https://token-plan-cn.xiaomimimo.com/v1"
+
+# Defaults for TTS & ASR
+default_voice = "mimo_default"
+default_format = "wav"
+# tts_model = "mimo-v2.5-tts"
+# asr_model = "mimo-v2.5-asr"
+
+timeout_secs = 120
+max_retries = 2

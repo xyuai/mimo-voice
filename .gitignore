@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+*.wav
+*.mp3
+*.pcm
+.env
+.DS_Store
+Thumbs.db
