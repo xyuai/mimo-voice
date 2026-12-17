@@ -83,8 +83,8 @@ impl PcmWav {
         }
 
         let mut samples = Vec::with_capacity(raw.len() / 2);
-        for pair in raw.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+        for &[lo, hi] in raw.as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes([lo, hi]));
         }
 
         Ok(Self {
@@ -138,8 +138,8 @@ impl PcmWav {
             }
             (2, 1) => {
                 let mut mono = Vec::with_capacity(self.samples.len() / 2);
-                for pair in self.samples.chunks_exact(2) {
-                    let avg = (i32::from(pair[0]) + i32::from(pair[1])) / 2;
+                for &[left, right] in self.samples.as_chunks::<2>().0 {
+                    let avg = (i32::from(left) + i32::from(right)) / 2;
                     mono.push(avg as i16);
                 }
                 Ok(mono)
